@@ -7,8 +7,9 @@ from torch.utils.data import Dataset, DataLoader
 import matplotlib.pyplot as plt
 import soundfile as sf
 import librosa
+import librosa.display
 from simulator import simulate_packet_loss
-from model import AudioAutoencoder1D
+from model import UNet1D
 
 # Set random seed for reproducibility
 np.random.seed(42)
@@ -92,43 +93,74 @@ def reconstruct_audio_overlap_add(model, corrupted_audio, mask, window_size=2048
     
     return final_output
 
+def calculate_snr(pristine, reconstructed, mask):
+    """Calculate Signal-to-Noise Ratio (SNR) in dB for the dropped regions."""
+    lost_indices = (mask == 0.0)
+    if not np.any(lost_indices): return float('inf')
+    
+    signal = pristine[lost_indices]
+    noise = pristine[lost_indices] - reconstructed[lost_indices]
+    
+    signal_power = np.sum(signal ** 2)
+    noise_power = np.sum(noise ** 2)
+    
+    if noise_power == 0: return float('inf')
+    return 10 * np.log10(signal_power / noise_power)
+
+def calculate_rmse(pristine, reconstructed, mask):
+    """Calculate Root Mean Square Error (RMSE) for the dropped regions."""
+    lost_indices = (mask == 0.0)
+    if not np.any(lost_indices): return 0.0
+    
+    error = pristine[lost_indices] - reconstructed[lost_indices]
+    return np.sqrt(np.mean(error ** 2))
+
 def plot_and_save_comparison(original, corrupted, reconstructed, mask, sr, filename="waveform_comparison.png"):
-    """Generates the 3-part waveform graph."""
+    """Generates a 3x2 grid plot with waveforms and spectrograms."""
     plt.style.use('dark_background')
-    fig, axes = plt.subplots(3, 1, figsize=(15, 10), sharex=True, sharey=True)
+    fig, axes = plt.subplots(3, 2, figsize=(20, 12))
     
     time = np.arange(len(original)) / sr
     
-    # 1. Original Waveform
-    axes[0].plot(time, original, color='#00d2ff', alpha=0.8, linewidth=1)
-    axes[0].set_title("Original Waveform (Pristine)", fontsize=14, color='#00d2ff', weight='bold')
-    axes[0].grid(True, linestyle='--', alpha=0.3)
+    def plot_spec(ax, audio_data, title, color_theme):
+        D = librosa.stft(audio_data)
+        S_db = librosa.amplitude_to_db(np.abs(D), ref=np.max)
+        img = librosa.display.specshow(S_db, sr=sr, x_axis='time', y_axis='log', ax=ax, cmap='magma')
+        ax.set_title(title, fontsize=14, color=color_theme, weight='bold')
     
-    # 2. Corrupted Waveform
-    axes[1].plot(time, corrupted, color='#ff3f3f', alpha=0.8, linewidth=1)
-    axes[1].set_title("Corrupted Waveform (Visible Packet Drops)", fontsize=14, color='#ff3f3f', weight='bold')
-    axes[1].grid(True, linestyle='--', alpha=0.3)
+    # 1. Original Waveform & Spectrogram
+    axes[0, 0].plot(time, original, color='#00d2ff', alpha=0.8, linewidth=1)
+    axes[0, 0].set_title("Original Waveform (Pristine)", fontsize=14, color='#00d2ff', weight='bold')
+    plot_spec(axes[0, 1], original, "Original Spectrogram", '#00d2ff')
     
-    # 3. AI-Reconstructed Waveform
-    # Base color is green (or blue) for preserved audio, and red for reconstructed audio
-    # Let's plot the reconstructed audio, but highlight reconstructed parts in red.
-    axes[2].plot(time, reconstructed, color='#00ff87', alpha=0.8, linewidth=1, label='Preserved')
+    # 2. Corrupted Waveform & Spectrogram
+    axes[1, 0].plot(time, corrupted, color='#ff3f3f', alpha=0.8, linewidth=1)
+    axes[1, 0].set_title("Corrupted Waveform (Visible Packet Drops)", fontsize=14, color='#ff3f3f', weight='bold')
+    plot_spec(axes[1, 1], corrupted, "Corrupted Spectrogram", '#ff3f3f')
+    
+    # 3. AI-Reconstructed Waveform & Spectrogram
+    axes[2, 0].plot(time, reconstructed, color='#00ff87', alpha=0.8, linewidth=1)
     
     # Find contiguous segments of mask == 0 to highlight in red
     diff = np.diff(np.concatenate(([1], mask, [1])))
     starts = np.where(diff == -1)[0]
     ends = np.where(diff == 1)[0]
-    
     for start, end in zip(starts, ends):
-        t_segment = time[start:end]
-        r_segment = reconstructed[start:end]
-        axes[2].plot(t_segment, r_segment, color='#ff0055', linewidth=1.2, label='AI Reconstructed' if start == starts[0] else "")
+        axes[2, 0].plot(time[start:end], reconstructed[start:end], color='#ff0055', linewidth=1.2)
         
-    axes[2].set_title("AI-Reconstructed Waveform (Gaps Filled)", fontsize=14, color='#00ff87', weight='bold')
-    axes[2].grid(True, linestyle='--', alpha=0.3)
-    axes[2].legend(loc="upper right")
+    axes[2, 0].set_title("AI-Reconstructed Waveform (Gaps Filled)", fontsize=14, color='#00ff87', weight='bold')
+    plot_spec(axes[2, 1], reconstructed, "Reconstructed Spectrogram", '#00ff87')
     
-    plt.xlabel("Time (Seconds)", fontsize=12)
+    # Formatting
+    for ax in axes[:, 0]:
+        ax.set_ylabel("Amplitude")
+        ax.grid(True, linestyle='--', alpha=0.3)
+        # Share x-axis for waveforms
+        ax.set_xlim(0, time[-1])
+        
+    axes[2, 0].set_xlabel("Time (Seconds)")
+    axes[2, 1].set_xlabel("Time (Seconds)")
+    
     plt.tight_layout()
     plt.savefig(filename, dpi=300)
     plt.close()
@@ -161,30 +193,39 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
     
-    model = AudioAutoencoder1D(window_size=window_size).to(device)
-    criterion = nn.MSELoss()
-    optimizer = optim.Adam(model.parameters(), lr=0.001)
+    model = UNet1D(window_size=window_size).to(device)
+    model_path = "sonicbridge_unet.pth"
     
-    # 5. Train Model
-    epochs = 40
-    print(f"Training 1D-CNN Autoencoder for {epochs} epochs...")
-    model.train()
-    for epoch in range(epochs):
-        epoch_loss = 0.0
-        for batch_x, batch_y in dataloader:
-            batch_x, batch_y = batch_x.to(device), batch_y.to(device)
-            
-            optimizer.zero_grad()
-            outputs = model(batch_x)
-            loss = criterion(outputs, batch_y)
-            loss.backward()
-            optimizer.step()
-            
-            epoch_loss += loss.item() * batch_x.size(0)
-            
-        epoch_loss /= len(dataset)
-        if (epoch + 1) % 5 == 0 or epoch == 0:
-            print(f"Epoch [{epoch+1}/{epochs}], Loss: {epoch_loss:.6f}")
+    # 5. Train or Load Model
+    if os.path.exists(model_path):
+        print(f"Loading pre-trained 1D U-Net model from {model_path}...")
+        model.load_state_dict(torch.load(model_path, map_location=device))
+    else:
+        criterion = nn.MSELoss()
+        optimizer = optim.Adam(model.parameters(), lr=0.001)
+        epochs = 40
+        print(f"Training 1D U-Net for {epochs} epochs...")
+        model.train()
+        for epoch in range(epochs):
+            epoch_loss = 0.0
+            for batch_x, batch_y in dataloader:
+                batch_x, batch_y = batch_x.to(device), batch_y.to(device)
+                
+                optimizer.zero_grad()
+                outputs = model(batch_x)
+                loss = criterion(outputs, batch_y)
+                loss.backward()
+                optimizer.step()
+                
+                epoch_loss += loss.item() * batch_x.size(0)
+                
+            epoch_loss /= len(dataset)
+            if (epoch + 1) % 5 == 0 or epoch == 0:
+                print(f"Epoch [{epoch+1}/{epochs}], Loss: {epoch_loss:.6f}")
+                
+        # Save model
+        torch.save(model.state_dict(), model_path)
+        print(f"Saved trained model to {model_path}")
             
     # 6. Reconstruct Audio
     print("Reconstructing missing audio packets...")
@@ -192,7 +233,15 @@ def main():
     sf.write("reconstructed.wav", reconstructed, sr)
     print("Saved reconstructed audio to reconstructed.wav")
     
-    # 7. Visualize and Save Plot
+    # 7. Calculate Metrics
+    snr = calculate_snr(audio, reconstructed, mask)
+    rmse = calculate_rmse(audio, reconstructed, mask)
+    print(f"\n--- Reconstruction Quality ---")
+    print(f"SNR (Signal-to-Noise Ratio): {snr:.2f} dB")
+    print(f"RMSE (Root Mean Square Error): {rmse:.4f}")
+    print(f"------------------------------\n")
+    
+    # 8. Visualize and Save Plot
     plot_and_save_comparison(audio, corrupted, reconstructed, mask, sr, filename="waveform_comparison.png")
     print("Pipeline completed successfully!")
 
